@@ -146,3 +146,4 @@ BEGIN;
             where total_amount is null;
 
 COMMIT;
+
