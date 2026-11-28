@@ -1,149 +1,174 @@
 -- =====================================================================
 -- РЕШЕНИЕ: исправление качества данных
--- Студент: _____________________
+-- Студент: Малыгин А.Р.
 -- =====================================================================
---
--- Инструкция:
---   1. Напишите здесь SQL-команды (UPDATE / DELETE / ALTER TABLE и т.д.),
---      которые исправляют найденные проблемы качества данных.
---   2. Каждую логическую группу исправлений сопровождайте комментарием:
---      какую проблему вы нашли и как её исправляете.
---   3. Скрипт должен быть идемпотентным или хотя бы безопасным для
---      однократного запуска на исходной "грязной" БД.
---   4. Перед отправкой проверьте свой результат через checker/run_checks.py
---
+-- Идемпотентность: каждый блок можно перезапускать.
+-- Миграции типов обёрнуты в DO-блоки с проверкой information_schema.
 -- =====================================================================
 
 BEGIN;
 
--- TODO: 1. Исправление типа данных customer_id в orders
-            -- Чисто числовые значения — trim + cast
-            update orders
-            set customer_id = btrim(customer_id)
-            WHERE btrim(customer_id) ~ '^\d+$';
+-- ---------------------------------------------------------------------
+-- TODO 1. orders.customer_id: нормализация + миграция типа + сироты
+-- ---------------------------------------------------------------------
+-- 1.1. Миграция типа (однократно; при повторном запуске — no-op)
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'orders' AND column_name = 'customer_id'
+          AND data_type IN ('character varying', 'text')
+    ) THEN
+        -- 1.1.1. Чисто числовые — btrim
+        UPDATE orders SET customer_id = btrim(customer_id)
+        WHERE btrim(customer_id) ~ '^\d+$';
 
-            -- CUST_<N> → <N> (после проверки, что такие id есть в customers)
-            update orders
-            set customer_id = substring(customer_id from '\d+$')
-            where customer_id ~* '^cust_\d+$';
+        -- 1.1.2. CUST_<N> → <N>
+        UPDATE orders SET customer_id = substring(customer_id from '\d+$')
+        WHERE customer_id ~* '^cust_\d+$';
 
-            -- Удаляем пустые строки
-            delete from
-            orders
-            where btrim(customer_id) = '';
+        -- 1.1.3. Пустые/пробельные — DELETE
+        DELETE FROM orders WHERE btrim(customer_id) = '';
 
-            -- обновляем тип данных
-            alter table orders alter column customer_id type integer using customer_id::integer;
+        -- 1.1.4. Миграция типа
+        ALTER TABLE orders ALTER COLUMN customer_id TYPE integer
+        USING btrim(customer_id)::integer;
+    END IF;
+END $$;
 
-            -- Удаляем клиентов, которых нет в customers
-            delete from orders o
-            where not exists (
-                select 1 from customers c
-                where c.customer_id = o.customer_id
-            );
-
-
--- TODO: 2. Устранение пропусков в customers.phone (или обоснование, почему
---          часть пропусков невозможно/не нужно восстанавливать)
-            -- Пустые -> null
-            update customers
-            set phone = NULL
-            where btrim(phone) = '';
-
-            --Приводим к общему виду
-            update customers
-            set phone = '+7' || right(regexp_replace(phone, '\D', '', 'g'), 10)
-            where btrim(phone) <> '' and length(regexp_replace(phone, '\D', '', 'g')) >= 10;
-
-            -- Пропуски невозможно восстановить, тк нет данных, откуда было бы можно достать эту информацию. Строки не удаляет, поскольку остальные данные клиента в порядке и по ним возможно получить информацию о заказах
+-- 1.2. Удаление сирот по customers (идемпотентно)
+DELETE FROM orders o
+WHERE NOT EXISTS (
+    SELECT 1 FROM customers c WHERE c.customer_id = o.customer_id
+);
 
 
--- TODO: 3. Устранение orphan product_id / promo_id в orders
-            -- Находим product_id, не существующие в products
-            delete from orders o
-                where o.product_id is null
-                or not exists (select 1 from products p
-                                where p.product_id = o.product_id);
+-- ---------------------------------------------------------------------
+-- TODO 2. customers.phone: нормализация формата
+-- ---------------------------------------------------------------------
+-- 2.1. Пустые → NULL
+UPDATE customers SET phone = NULL
+WHERE btrim(phone) = '' OR phone IS NULL;
 
-            -- Так же Находим и promo_id, но тк это не критичные данные, то сам заказ не Удаляем
-            update orders o
-            set promo_id = null
-            where o.promo_id is not null
-            and not exists (
-                select 1 from promotions p
-                where p.promo_id = o.promo_id
-            );
+-- 2.2. E.164 (+7XXXXXXXXXX)
+UPDATE customers
+SET phone = '+7' || right(regexp_replace(phone, '\D', '', 'g'), 10)
+WHERE btrim(phone) <> ''
+  AND length(regexp_replace(phone, '\D', '', 'g')) >= 10;
 
--- TODO: 4. Исправление логических ошибок в customers
---          (даты рождения в будущем, нереалистичный возраст, невалидные email,
---           "мусорные" значения в city)
+-- 2.3. Опционально (только если missing_pct >= 30%):
+--      удаляем клиентов без телефона, у которых нет ни одного заказа
+--      (без телефона и без заказов клиент не приносит бизнес-ценности,
+--       но и в справочнике не нужен)
+--       Применяем только после согласования с бизнесом!
+-- DELETE FROM customers c
+-- WHERE (c.phone IS NULL OR btrim(c.phone) = '')
+--   AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id);
 
-            -- Меняем невозможные значения возраста на минимум 14 лет на момент регистрации, тут же исправляем невалидные даты рождения
-            update customers
-            set birth_date = null
-            where birth_date > '2007-01-01';
-
-            -- Исправляем email. Пустые строки → NULL, чтобы в дальнейшем было проще смотреть на клиентов с незаполненной почтой
-            update customers set email = null where btrim(email) = '';
-
-            -- Восстанавливаем @ перед gmail.com, тк нашли, что некорректные email встречаются только с таким доменом
-            update customers
-            set email = regexp_replace(email, '(gmail\.com)$', '@\1', 'i')
-            where email is not null
-            and btrim(email) <> ''
-            and email NOT LIKE '%@%'
-            and email ~ '^[a-zA-Z0-9._%+-]+gmail\.com$';
-
-            -- Удаляем числовые значения в city
-            update customers
-            set city = null
-            where city ~ '^[0-9]+$';
-
-            -- Правим даты регистрации
-            update customers
-            set registration_date = '2021-06-22'
-            where registration_date < '2021-01-01';
-
-            -- Приводим фио и телефон к общему виду
-            update customers
-            set full_name = regexp_replace(full_name, '^(г-н|г-жа|тов)\.?\s+', '')
-            where full_name ~ '^(г-н|г-жа|тов)\.?\s';
+-- 2.4. Обоснование, если доля всё ещё >30%:
+--      см. audit_report.md 5 — восстановление phone без внешних данных невозможно;
+--      эскалируется к владельцу данных.
 
 
--- TODO: 5. Анализ и решение по проблемному периоду с провалом заказов
---          (опишите в отдельном md-файле, ПОЧЕМУ возник пробел и
---           что вы решили сделать: исключить период из анализа,
---           пометить как "данные отсутствуют", и т.п. — придумывать
---           несуществующие заказы не нужно, если это не обосновано)
-            
+-- ---------------------------------------------------------------------
+-- TODO 3. orders.product_id / promo_id: сироты
+-- ---------------------------------------------------------------------
+-- 3.1. product_id: NULL и сироты → DELETE (заказ без продукта недопустим)
+DELETE FROM orders o
+WHERE o.product_id IS NULL
+   OR NOT EXISTS (SELECT 1 FROM products p WHERE p.product_id = o.product_id);
 
--- TODO: 6. Устранение пропусков в orders.total_amount
-            
-            -- Заполняем пустые поля исходя из значений таблицы products и указанного оличества
-            update orders o
-            set total_amount = sub.s
-            from (
-            select order_id, sum(price * quantity) AS s
-            from orders o join
-                products p on
-                p.product_id = o.product_id
-            group by order_id
-            ) sub
-            where o.order_id = sub.order_id
-            and o.total_amount is null;
+-- 3.2. promo_id: сироты → NULL (заказ сохраняем)
+UPDATE orders o SET promo_id = NULL
+WHERE o.promo_id IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM promotions p WHERE p.promo_id = o.promo_id);
 
-            -- Проверяем отрицательные значения
-            update orders o
-            set total_amount = sub.s
-            from (select order_id, sum(price * quantity) AS s
-                from orders o join products p on p.product_id = o.product_id
-                group by order_id) sub
-            where o.order_id = sub.order_id
-            and o.total_amount <= 0;
 
-            -- Удаляем незаполненные после этих действий строки
-            delete from orders
-            where total_amount is null;
+-- ---------------------------------------------------------------------
+-- TODO 4. customers: даты, email, city, ФИО
+-- ---------------------------------------------------------------------
+-- 4.1. birth_date: будущее + нереалистичный возраст (14–100) → NULL
+UPDATE customers SET birth_date = NULL
+WHERE birth_date > CURRENT_DATE
+   OR (birth_date IS NOT NULL AND registration_date IS NOT NULL
+       AND (registration_date < birth_date
+            OR age(registration_date, birth_date) < INTERVAL '14 years'
+            OR age(registration_date, birth_date) > INTERVAL '100 years'));
+
+-- 4.2. email: пустые → NULL
+UPDATE customers SET email = NULL
+WHERE email IS NOT NULL AND btrim(email) = '';
+
+-- 4.3. email: gmail.com-без-@ → вставить @
+UPDATE customers
+SET email = regexp_replace(email, '(gmail\.com)$', '@\1', 'i')
+WHERE email IS NOT NULL
+  AND btrim(email) <> ''
+  AND email NOT LIKE '%@%'
+  AND email ~ '^[a-zA-Z0-9._%+-]+gmail\.com$';
+
+-- 4.4. city: числа → NULL
+UPDATE customers SET city = NULL
+WHERE city ~ '^[0-9]+$';
+
+-- 4.5. registration_date: заглушки → NULL; ранние → 2021-06-22 (первый
+--      рабочий день после запуска регистрации, зафиксировано в отчёте)
+UPDATE customers SET registration_date = NULL
+WHERE registration_date IN (DATE '1900-01-01', DATE '0001-01-01', DATE '1970-01-01');
+
+UPDATE customers SET registration_date = DATE '2021-06-22'
+WHERE registration_date < DATE '2021-01-01';
+
+UPDATE customers SET registration_date = NULL
+WHERE registration_date > CURRENT_DATE;
+
+-- 4.6. full_name: снять обращения
+UPDATE customers
+SET full_name = regexp_replace(full_name, '^(г-н|г-жа|тов)\.?\s+', '')
+WHERE full_name ~ '^(г-н|г-жа|тов)\.?\s';
+
+
+-- ---------------------------------------------------------------------
+-- TODO 5. orders: провал по месяцам
+-- ---------------------------------------------------------------------
+-- Диагностика:
+--   select date_trunc('month', order_date) as m, count(*) from orders
+--   where order_date is not null group by 1 order by 1;
+-- Решение — по факту. Если провал реальный — удаление заказов провального
+-- месяца (крайняя мера, обосновать в отчёте):
+-- DELETE FROM orders
+-- WHERE date_trunc('month', order_date) = DATE '<yyyy-mm-01>';
+
+
+-- ---------------------------------------------------------------------
+-- TODO 6. orders.total_amount: NULL и <= 0
+-- ---------------------------------------------------------------------
+-- 6.1. Пересчёт NULL из таблицы products
+UPDATE orders o
+SET total_amount = sub.s
+FROM (
+    SELECT o2.order_id, SUM(p.price * o2.quantity) AS s
+    FROM orders o2
+    JOIN products p ON p.product_id = o2.product_id
+    GROUP BY o2.order_id
+) sub
+WHERE o.order_id = sub.order_id
+  AND o.total_amount IS NULL;
+
+-- 6.2. Пересчёт <= 0 из позиций
+UPDATE orders o
+SET total_amount = sub.s
+FROM (
+    SELECT o2.order_id, SUM(p.price * o2.quantity) AS s
+    FROM orders o2
+    JOIN products p ON p.product_id = o2.product_id
+    GROUP BY o2.order_id
+) sub
+WHERE o.order_id = sub.order_id
+  AND o.total_amount <= 0;
+
+-- 6.3. Остаток (quantity NULL → пересчёт невозможен) — DELETE
+DELETE FROM orders
+WHERE total_amount IS NULL OR total_amount <= 0;
 
 COMMIT;
-
